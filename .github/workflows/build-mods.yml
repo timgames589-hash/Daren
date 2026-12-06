@@ -1,133 +1,101 @@
-name: Build APK
+#!/usr/bin/env bash
+# Собирает мод Bearite в готовый zip: компилирует src/*.c и src/*.cpp в .so и пакует всё рядом с mod.json.
+#
+#   bash build-mod.sh <папка-мода> [папка-результата]      (результат по умолчанию: dist/)
+#
+# Нужны: Android NDK (переменная ANDROID_NDK_HOME) и python3.
+# В mod.json поле "libs" должно указывать, куда положить библиотеку, например
+#   "libs": ["libs/arm64-v8a/libmymod.so"]
+# Папку src/ в zip не кладём, остальное содержимое папки мода (icon.png, бандлы) кладём как есть.
+#
+# Для отладки можно подменить компилятор: CC=gcc CXX=g++ LDLIBS="-ldl -lm" bash build-mod.sh ...
+set -euo pipefail
 
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
+MOD_DIR="${1:?Укажи папку мода: bash build-mod.sh mods/my-mod}"
+OUT="${2:-dist}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MOD_DIR="$(cd "$MOD_DIR" && pwd)"
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
-permissions:
-  contents: write
+[ -f "$MOD_DIR/mod.json" ] || { echo "Нет mod.json в $MOD_DIR" >&2; exit 1; }
 
-env:
-  NDK_VERSION: "26.1.10909125"
-  CMAKE_VERSION: "3.22.1"
-  ANDROID_API: "24"
-  # master Dobby (2024-03) не собирается под Android; проверено матрицей: рабочие 6f065cf, d353eea, 6a80a61
-  DOBBY_REF: "6f065cfcce47e5aa43901910eb702884f3cf4777"
+# id мода и путь к библиотеке из mod.json
+INFO="$(python3 - "$MOD_DIR/mod.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+libs = m.get("libs") or []
+print(m.get("id", ""))
+print(libs[0] if libs else "")
+PY
+)"
+ID="$(printf '%s\n' "$INFO" | sed -n 1p)"
+LIB="$(printf '%s\n' "$INFO" | sed -n 2p)"
+[ -n "$ID" ]  || { echo "В mod.json нет id" >&2; exit 1; }
+[ -n "$LIB" ] || { echo "В mod.json нет libs, например \"libs\": [\"libs/arm64-v8a/lib$ID.so\"]" >&2; exit 1; }
 
-jobs:
-  build:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
+# компилятор: из NDK, если не задан вручную
+if [ -z "${CC:-}" ]; then
+  NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_LATEST_HOME:-}}}"
+  [ -n "$NDK" ] || { echo "Нужен Android NDK: задай ANDROID_NDK_HOME" >&2; exit 1; }
+  TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+  API="${ANDROID_API:-24}"
+  CC="$TC/aarch64-linux-android${API}-clang"
+  CXX="$TC/aarch64-linux-android${API}-clang++"
+  NM="${NM:-$TC/llvm-nm}"
+fi
+CXX="${CXX:-$CC}"
+NM="${NM:-nm}"
+CFLAGS_ALL="-fPIC -O2 -Wall -fvisibility=hidden ${EXTRA_CFLAGS:-}"
+LDLIBS="${LDLIBS:--llog -ldl -lm}"
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
+shopt -s nullglob
+C_SRC=("$MOD_DIR"/src/*.c)
+CPP_SRC=("$MOD_DIR"/src/*.cpp)
+[ $(( ${#C_SRC[@]} + ${#CPP_SRC[@]} )) -gt 0 ] || { echo "В $MOD_DIR/src нет .c или .cpp файлов" >&2; exit 1; }
 
-      - name: Install NDK and CMake
-        run: |
-          SDKM="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)"
-          yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "ndk;${NDK_VERSION}" "cmake;${CMAKE_VERSION}"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+PKG="$STAGE/pkg"
+mkdir -p "$PKG" "$STAGE/obj"
+cp -r "$MOD_DIR"/. "$PKG"/
+rm -rf "$PKG/src"
+mkdir -p "$PKG/$(dirname "$LIB")"
 
-      - name: Build Dobby
-        env:
-          DOBBY_ABIS: "arm64-v8a armeabi-v7a"
-        run: |
-          set +e
-          bash scripts/build_dobby.sh 2>&1 | tee dobby_build.log
-          rc=${PIPESTATUS[0]}
-          if [ "$rc" -ne 0 ]; then
-            # дублируем ошибки в аннотации, чтобы их было видно без скачивания лога
-            grep -E -i "error|fatal|cannot|not found|undefined" dobby_build.log | head -15 | cut -c1-300 | while IFS= read -r l; do echo "::error::${l}"; done
-          fi
-          exit "$rc"
+OBJ=()
+i=0
+for f in "${C_SRC[@]}"; do
+  o="$STAGE/obj/$((i++)).o"
+  # shellcheck disable=SC2086
+  "$CC" -c $CFLAGS_ALL -I"$HERE" -I"$MOD_DIR/src" "$f" -o "$o"
+  OBJ+=("$o")
+done
+for f in "${CPP_SRC[@]}"; do
+  o="$STAGE/obj/$((i++)).o"
+  # shellcheck disable=SC2086
+  "$CXX" -c -std=c++17 $CFLAGS_ALL -I"$HERE" -I"$MOD_DIR/src" "$f" -o "$o"
+  OBJ+=("$o")
+done
 
-      # Gradle ставим сами и с повторами: setup-gradle падал на скачивании (HTTP 503/504 у services.gradle.org).
-      # 8.14.3 — последняя ветка 8.x, с которой работает наш Android Gradle Plugin 8.2.2 (Gradle 9 его не поддерживает)
-      - name: Install Gradle 8.14.3 (with retries)
-        run: |
-          set -e
-          V=8.14.3
-          mkdir -p "$HOME/gradle-dist"
-          ok=0
-          for attempt in 1 2 3 4 5 6; do
-            for url in \
-              "https://github.com/gradle/gradle-distributions/releases/download/v${V}/gradle-${V}-bin.zip" \
-              "https://services.gradle.org/distributions/gradle-${V}-bin.zip"; do
-              if curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 -o "$HOME/gradle-dist/g.zip" "$url" && unzip -tq "$HOME/gradle-dist/g.zip" > /dev/null; then ok=1; break 2; fi
-              echo "не вышло: $url (попытка $attempt)"
-            done
-            sleep $((attempt * 5))
-          done
-          [ "$ok" = 1 ] || { echo "::error::Не удалось скачать Gradle ${V}"; exit 1; }
-          unzip -q "$HOME/gradle-dist/g.zip" -d "$HOME/gradle-dist"
-          echo "$HOME/gradle-dist/gradle-${V}/bin" >> "$GITHUB_PATH"
+LINKER="$CC"
+EXTRA_LINK=""
+if [ ${#CPP_SRC[@]} -gt 0 ]; then LINKER="$CXX"; EXTRA_LINK="-static-libstdc++"; fi
+# shellcheck disable=SC2086
+"$LINKER" -shared -Wl,-z,max-page-size=16384 $EXTRA_LINK -o "$PKG/$LIB" "${OBJ[@]}" $LDLIBS
 
-      - uses: gradle/actions/setup-gradle@v3
+# мод должен экспортировать bearite_mod_init
+if ! "$NM" -D --defined-only "$PKG/$LIB" | grep -qw bearite_mod_init; then
+  echo "В библиотеке нет экспортируемой функции bearite_mod_init (проверь visibility(\"default\"))" >&2
+  exit 1
+fi
 
-      - name: Build debug APK
-        run: |
-          set +e
-          gradle :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle_build.log
-          rc=${PIPESTATUS[0]}
-          if [ "$rc" -ne 0 ]; then
-            # ошибки компиляции и ресурсов дублируем в аннотации
-            grep -E "^e: |error:|AAPT|Resource|What went wrong|Execution failed|> " gradle_build.log | head -25 | cut -c1-400 | while IFS= read -r l; do echo "::error::${l}"; done
-          fi
-          exit "$rc"
-
-      # расшифровка адресов из аварии: положи смещения (hex, по одному в строке) в scripts/symbolize.txt
-      - name: Symbolize crash offsets
-        if: always()
-        run: |
-          NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
-          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          for lib in $(find app/build -name libbearite_mod.so); do
-            echo "::notice::lib $lib size=$(stat -c %s "$lib") buildid=$("$TC/llvm-readelf" -n "$lib" | grep -o 'Build ID: .*')"
-            [ -f scripts/symbolize.txt ] || continue
-            while read -r off; do
-              [ -z "$off" ] && continue
-              r=$("$TC/llvm-addr2line" -f -C -i -e "$lib" "0x$off" | tr '\n' ' ')
-              echo "::notice::$(basename "$(dirname "$lib")") $off => $r"
-            done < scripts/symbolize.txt
-          done
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Bearite-debug
-          path: |
-            app/build/outputs/apk/debug/*.apk
-
-  # Релиз «Zzz» — только по явной метке в репозитории (иначе CI ничего не публикует):
-  #   файл RELEASE_ZZZ в корне  -> создать/обновить релиз Zzz с APK из этой сборки
-  #   файл DELETE_ZZZ в корне   -> удалить релиз Zzz вместе с файлами и тегом (ничего не сохраняется)
-  zzz:
-    needs: build
-    if: ${{ always() }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Решаем, что делать
-        id: mark
-        run: |
-          if [ -f DELETE_ZZZ ]; then echo "act=delete" >> "$GITHUB_OUTPUT"
-          elif [ -f RELEASE_ZZZ ] && [ "${{ needs.build.result }}" != "failure" ]; then echo "act=release" >> "$GITHUB_OUTPUT"
-          else echo "act=none" >> "$GITHUB_OUTPUT"; fi
-      - name: Удалить релиз Zzz
-        if: steps.mark.outputs.act == 'delete'
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: gh release delete Zzz --cleanup-tag --yes -R "$GITHUB_REPOSITORY" || true
-      - uses: actions/download-artifact@v4
-        if: steps.mark.outputs.act == 'release'
-        with: { path: apks }
-      - name: Создать релиз Zzz
-        if: steps.mark.outputs.act == 'release'
-        env: { GH_TOKEN: "${{ github.token }}" }
-        run: |
-          gh release delete Zzz --cleanup-tag --yes -R "$GITHUB_REPOSITORY" || true
-          cp apks/*/*.apk Bearite.apk
-          gh release create Zzz Bearite.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Zzz" --notes "Временный релиз"
+python3 - "$PKG" "$OUT/$ID.zip" <<'PY'
+import os, sys, zipfile
+src, dst = sys.argv[1:3]
+with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+    for root, _, files in os.walk(src):
+        for name in sorted(files):
+            p = os.path.join(root, name)
+            z.write(p, os.path.relpath(p, src))
+PY
+echo "Готово: $OUT/$ID.zip"
