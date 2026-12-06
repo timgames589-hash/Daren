@@ -1,0 +1,61 @@
+{
+  "id": "daren-update",
+  "name": "Daren & Backrooms Events",
+  "version": "1.0.0",
+  "author": "Timker",
+  "description": "Adds Backrooms events (Dangerous, Echoes of 1112, Millennium Glitch), Saved Him achievement, and Daren curse toggle.",
+  "libs": ["libs/arm64-v8a/libdarenupdate.so"],
+  "achievements": [
+    {
+      "id": "saved_him",
+      "name": "Saved Him (Спас его)",
+      "desc": "Defeated Shadow Bear in The Backrooms... or did you release Daren?"
+    }
+  ],
+  "settings": [
+    {
+      "id": "daren_mode",
+      "type": "bool",
+      "name": "Daren (Режим проклятия)",
+      "default": false
+    },
+    {
+      "id": "dangerous_event",
+      "type": "bool",
+      "name": "Event: Dangerous (1-е лицо и туман)",
+      "default": false
+    },
+    {
+      "id": "glitch_event",
+      "type": "bool",
+      "name": "Event: Millennium Glitch (2000)",
+      "default": false
+    },
+    {
+      "id": "unlock_saved",
+      "type": "bool",
+      "name": "Unlock 'Saved Him' Achievement",
+      "default": false
+    }
+  ],
+  "hud": [
+    {
+      "label": "DANGEROUS",
+      "setting": "dangerous_event",
+      "action": "toggle",
+      "pos": "right"
+    },
+    {
+      "label": "GLITCH",
+      "setting": "glitch_event",
+      "action": "toggle",
+      "pos": "right"
+    },
+    {
+      "label": "DAREN",
+      "setting": "daren_mode",
+      "action": "toggle",
+      "pos": "left"
+    }
+  ]
+}
