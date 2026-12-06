@@ -1,0 +1,133 @@
+name: Build APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: "26.1.10909125"
+  CMAKE_VERSION: "3.22.1"
+  ANDROID_API: "24"
+  # master Dobby (2024-03) не собирается под Android; проверено матрицей: рабочие 6f065cf, d353eea, 6a80a61
+  DOBBY_REF: "6f065cfcce47e5aa43901910eb702884f3cf4777"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install NDK and CMake
+        run: |
+          SDKM="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;${NDK_VERSION}" "cmake;${CMAKE_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Build Dobby
+        env:
+          DOBBY_ABIS: "arm64-v8a armeabi-v7a"
+        run: |
+          set +e
+          bash scripts/build_dobby.sh 2>&1 | tee dobby_build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # дублируем ошибки в аннотации, чтобы их было видно без скачивания лога
+            grep -E -i "error|fatal|cannot|not found|undefined" dobby_build.log | head -15 | cut -c1-300 | while IFS= read -r l; do echo "::error::${l}"; done
+          fi
+          exit "$rc"
+
+      # Gradle ставим сами и с повторами: setup-gradle падал на скачивании (HTTP 503/504 у services.gradle.org).
+      # 8.14.3 — последняя ветка 8.x, с которой работает наш Android Gradle Plugin 8.2.2 (Gradle 9 его не поддерживает)
+      - name: Install Gradle 8.14.3 (with retries)
+        run: |
+          set -e
+          V=8.14.3
+          mkdir -p "$HOME/gradle-dist"
+          ok=0
+          for attempt in 1 2 3 4 5 6; do
+            for url in \
+              "https://github.com/gradle/gradle-distributions/releases/download/v${V}/gradle-${V}-bin.zip" \
+              "https://services.gradle.org/distributions/gradle-${V}-bin.zip"; do
+              if curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 -o "$HOME/gradle-dist/g.zip" "$url" && unzip -tq "$HOME/gradle-dist/g.zip" > /dev/null; then ok=1; break 2; fi
+              echo "не вышло: $url (попытка $attempt)"
+            done
+            sleep $((attempt * 5))
+          done
+          [ "$ok" = 1 ] || { echo "::error::Не удалось скачать Gradle ${V}"; exit 1; }
+          unzip -q "$HOME/gradle-dist/g.zip" -d "$HOME/gradle-dist"
+          echo "$HOME/gradle-dist/gradle-${V}/bin" >> "$GITHUB_PATH"
+
+      - uses: gradle/actions/setup-gradle@v3
+
+      - name: Build debug APK
+        run: |
+          set +e
+          gradle :app:assembleDebug --no-daemon --stacktrace 2>&1 | tee gradle_build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            # ошибки компиляции и ресурсов дублируем в аннотации
+            grep -E "^e: |error:|AAPT|Resource|What went wrong|Execution failed|> " gradle_build.log | head -25 | cut -c1-400 | while IFS= read -r l; do echo "::error::${l}"; done
+          fi
+          exit "$rc"
+
+      # расшифровка адресов из аварии: положи смещения (hex, по одному в строке) в scripts/symbolize.txt
+      - name: Symbolize crash offsets
+        if: always()
+        run: |
+          NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for lib in $(find app/build -name libbearite_mod.so); do
+            echo "::notice::lib $lib size=$(stat -c %s "$lib") buildid=$("$TC/llvm-readelf" -n "$lib" | grep -o 'Build ID: .*')"
+            [ -f scripts/symbolize.txt ] || continue
+            while read -r off; do
+              [ -z "$off" ] && continue
+              r=$("$TC/llvm-addr2line" -f -C -i -e "$lib" "0x$off" | tr '\n' ' ')
+              echo "::notice::$(basename "$(dirname "$lib")") $off => $r"
+            done < scripts/symbolize.txt
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Bearite-debug
+          path: |
+            app/build/outputs/apk/debug/*.apk
+
+  # Релиз «Zzz» — только по явной метке в репозитории (иначе CI ничего не публикует):
+  #   файл RELEASE_ZZZ в корне  -> создать/обновить релиз Zzz с APK из этой сборки
+  #   файл DELETE_ZZZ в корне   -> удалить релиз Zzz вместе с файлами и тегом (ничего не сохраняется)
+  zzz:
+    needs: build
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Решаем, что делать
+        id: mark
+        run: |
+          if [ -f DELETE_ZZZ ]; then echo "act=delete" >> "$GITHUB_OUTPUT"
+          elif [ -f RELEASE_ZZZ ] && [ "${{ needs.build.result }}" != "failure" ]; then echo "act=release" >> "$GITHUB_OUTPUT"
+          else echo "act=none" >> "$GITHUB_OUTPUT"; fi
+      - name: Удалить релиз Zzz
+        if: steps.mark.outputs.act == 'delete'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release delete Zzz --cleanup-tag --yes -R "$GITHUB_REPOSITORY" || true
+      - uses: actions/download-artifact@v4
+        if: steps.mark.outputs.act == 'release'
+        with: { path: apks }
+      - name: Создать релиз Zzz
+        if: steps.mark.outputs.act == 'release'
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release delete Zzz --cleanup-tag --yes -R "$GITHUB_REPOSITORY" || true
+          cp apks/*/*.apk Bearite.apk
+          gh release create Zzz Bearite.apk -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Zzz" --notes "Временный релиз"
